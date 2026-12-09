@@ -31,10 +31,24 @@ if [ "$method" = "POST" ]; then
   [ -n "$out_file" ] && printf '%s' "$body" > "$out_file"
   [ -n "$fmt" ] && echo "${STUB_TRIGGER_HTTP:-200}"
 else
-  body="${STUB_STATUS_BODY}"
+  status_poll_count=1
+  if [ -n "${STUB_STATUS_COUNT_FILE:-}" ]; then
+    status_poll_count=0
+    [ ! -f "$STUB_STATUS_COUNT_FILE" ] || status_poll_count="$(cat "$STUB_STATUS_COUNT_FILE")"
+    status_poll_count=$((status_poll_count + 1))
+    printf '%s' "$status_poll_count" > "$STUB_STATUS_COUNT_FILE"
+  fi
+  case "$status_poll_count" in
+    1) status_http="${STUB_STATUS_HTTP_1:-${STUB_STATUS_HTTP:-200}}"; body="${STUB_STATUS_BODY_1:-${STUB_STATUS_BODY:-}}" ;;
+    2) status_http="${STUB_STATUS_HTTP_2:-${STUB_STATUS_HTTP:-200}}"; body="${STUB_STATUS_BODY_2:-${STUB_STATUS_BODY:-}}" ;;
+    3) status_http="${STUB_STATUS_HTTP_3:-${STUB_STATUS_HTTP:-200}}"; body="${STUB_STATUS_BODY_3:-${STUB_STATUS_BODY:-}}" ;;
+    4) status_http="${STUB_STATUS_HTTP_4:-${STUB_STATUS_HTTP:-200}}"; body="${STUB_STATUS_BODY_4:-${STUB_STATUS_BODY:-}}" ;;
+    5) status_http="${STUB_STATUS_HTTP_5:-${STUB_STATUS_HTTP:-200}}"; body="${STUB_STATUS_BODY_5:-${STUB_STATUS_BODY:-}}" ;;
+    *) status_http="${STUB_STATUS_HTTP:-200}"; body="${STUB_STATUS_BODY:-}" ;;
+  esac
   [ -n "$body" ] || body='{"status":"finished"}'
   [ -n "$out_file" ] && printf '%s' "$body" > "$out_file"
-  [ -n "$fmt" ] && echo "${STUB_STATUS_HTTP:-200}"
+  [ -n "$fmt" ] && echo "$status_http"
 fi
 exit 0
 EOF
@@ -89,13 +103,36 @@ run_test "deployment cancelled" 4 env COOLIFY_API_URL=https://x.example COOLIFY_
 make_stub_curl
 run_test "deploy wait times out" 5 env COOLIFY_API_URL=https://x.example COOLIFY_API_TOKEN=t POLL_INTERVAL=0 DEPLOY_TIMEOUT=0 STUB_STATUS_BODY='{"status":"in_progress"}' bash "$HERE/coolify-deploy.sh" abc123
 
-# Test 8: trigger returns no deployment_uuid (legacy) -> exit 0 without waiting
+# Test 8: trigger returns no deployment_uuid -> exit 4 without claiming success
 make_stub_curl
-run_test "legacy trigger without uuid" 0 env COOLIFY_API_URL=https://x.example COOLIFY_API_TOKEN=t STUB_TRIGGER_BODY='{"message":"Deployment request queued."}' bash "$HERE/coolify-deploy.sh" abc123
+run_test "trigger returns no deployment uuid" 4 env COOLIFY_API_URL=https://x.example COOLIFY_API_TOKEN=t STUB_TRIGGER_BODY='{"message":"Deployment request queued."}' bash "$HERE/coolify-deploy.sh" abc123
 
-# Test 9: status endpoint unavailable -> proceeds after 3 attempts, exit 0
+# Test 9: preserve nested deployment_uuid responses
 make_stub_curl
-run_test "status endpoint unavailable" 0 env COOLIFY_API_URL=https://x.example COOLIFY_API_TOKEN=t POLL_INTERVAL=0 STUB_STATUS_HTTP=404 bash "$HERE/coolify-deploy.sh" abc123
+run_test "nested deployment uuid" 0 env COOLIFY_API_URL=https://x.example COOLIFY_API_TOKEN=t POLL_INTERVAL=0 STUB_TRIGGER_BODY='{"deployments":[{"deployment_uuid":"dep123"}]}' bash "$HERE/coolify-deploy.sh" abc123
 
-rm -f "$HERE/curl"
+# Test 10: status endpoint unavailable -> fails closed after 3 attempts
+make_stub_curl
+rm -f "$HERE/status-count"
+run_test "status endpoint unavailable" 4 env COOLIFY_API_URL=https://x.example COOLIFY_API_TOKEN=t POLL_INTERVAL=0 STUB_STATUS_HTTP=404 STUB_STATUS_COUNT_FILE="$HERE/status-count" bash "$HERE/coolify-deploy.sh" abc123
+if [ "$(cat "$HERE/status-count")" != "3" ]; then
+  echo "FAIL (expected 3 status polls before failing closed)"
+  exit 1
+fi
+
+# Test 11: a successful poll resets consecutive status failures
+make_stub_curl
+rm -f "$HERE/status-count"
+run_test "status polling retries consecutive failures" 4 env COOLIFY_API_URL=https://x.example COOLIFY_API_TOKEN=t POLL_INTERVAL=0 STUB_STATUS_COUNT_FILE="$HERE/status-count" STUB_STATUS_HTTP_1=404 STUB_STATUS_HTTP_2=200 STUB_STATUS_HTTP_3=404 STUB_STATUS_HTTP_4=404 STUB_STATUS_HTTP_5=404 STUB_STATUS_BODY='{"status":"in_progress"}' bash "$HERE/coolify-deploy.sh" abc123
+if [ "$(cat "$HERE/status-count")" != "5" ]; then
+  echo "FAIL (expected 5 status polls after a successful poll reset)"
+  exit 1
+fi
+
+# Test 12: timeout remains the result when a later deployment fails
+make_stub_curl
+rm -f "$HERE/status-count"
+run_test "timeout exit takes precedence" 5 env COOLIFY_API_URL=https://x.example COOLIFY_API_TOKEN=t POLL_INTERVAL=0 DEPLOY_TIMEOUT=0 STUB_STATUS_COUNT_FILE="$HERE/status-count" STUB_STATUS_BODY_1='{"status":"in_progress"}' STUB_STATUS_BODY_2='{"status":"failed"}' bash "$HERE/coolify-deploy.sh" abc123 def456
+
+rm -f "$HERE/curl" "$HERE/status-count"
 echo "All tests passed."
