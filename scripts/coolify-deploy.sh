@@ -14,13 +14,13 @@
 # GET /api/v1/deployments/<deployment_uuid> until the status is:
 #   finished           -> success
 #   failed|cancelled|error -> failure
-# Unknown statuses keep polling. If the status endpoint is unavailable
-# (older Coolify), we log a warning and stop waiting instead of blocking.
+# Unknown statuses keep polling. Missing IDs or an unavailable status endpoint
+# fail closed because the deployment cannot be verified.
 #
 # Exits 0 if all deployments finished, non-zero otherwise:
 #   2 = no UUID provided
 #   3 = missing COOLIFY_API_TOKEN
-#   4 = one or more deploys failed or were cancelled
+#   4 = one or more deploys failed or could not be verified
 #   5 = timed out waiting for a deployment
 set -euo pipefail
 
@@ -73,7 +73,7 @@ http() { # <GET|POST> <url> [json-body]
   printf '%s' "$code"
 }
 
-wait_for_deployment() { # <deployment_uuid> -> 0 finished | 1 failed | 2 timed out
+wait_for_deployment() { # <deployment_uuid> -> 0 finished | 1 failed/unverified | 2 timed out
   local dep_uuid="$1" waited=0 status poll_fails=0
   while true; do
     code="$(http GET "${COOLIFY_API_URL}/api/v1/deployments/${dep_uuid}")"
@@ -93,8 +93,8 @@ wait_for_deployment() { # <deployment_uuid> -> 0 finished | 1 failed | 2 timed o
       poll_fails=$((poll_fails + 1))
       echo "    WARN: status poll for ${dep_uuid} returned HTTP ${code} (attempt ${poll_fails})" >&2
       if [ "$poll_fails" -ge 3 ]; then
-        echo "    WARN: status endpoint unavailable; proceeding without waiting (legacy API?)" >&2
-        return 0
+        echo "    ERROR: status endpoint unavailable; cannot verify deployment ${dep_uuid}" >&2
+        return 1
       fi
     fi
     if [ "$waited" -ge "$DEPLOY_TIMEOUT" ]; then
@@ -113,7 +113,7 @@ for uuid in "$@"; do
   echo "  ${uuid} -> HTTP ${code}: ${body}"
   if [ "$code" != "200" ]; then
     echo "  ERROR: deploy failed for ${uuid} (HTTP ${code})" >&2
-    fail=4
+    if [ "$fail" -lt 4 ]; then fail=4; fi
     continue
   fi
   dep_uuid="$(json_field "$body" deployment_uuid || true)"
@@ -133,7 +133,8 @@ if isinstance(deps, list) and deps:
 ' 2>/dev/null || true)"
   fi
   if [ -z "$dep_uuid" ]; then
-    echo "  WARN: no deployment_uuid in trigger response; skipping wait (legacy API?)" >&2
+    echo "  ERROR: deploy trigger returned no deployment_uuid; cannot verify ${uuid}" >&2
+    if [ "$fail" -lt 4 ]; then fail=4; fi
     continue
   fi
   echo "  waiting for deployment ${dep_uuid} (timeout ${DEPLOY_TIMEOUT}s)..."
@@ -141,9 +142,8 @@ if isinstance(deps, list) and deps:
   wait_for_deployment "$dep_uuid" || rc=$?
   if [ "$rc" = "2" ]; then
     fail=5
-  elif [ "$rc" != "0" ]; then
+  elif [ "$rc" != "0" ] && [ "$fail" -lt 4 ]; then
     fail=4
   fi
 done
-
 exit $fail
