@@ -70,9 +70,10 @@ on:
   workflow_dispatch:
 concurrency:
   group: deploy-\${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 permissions:
   contents: read
+  actions: read
   issues: write
   pull-requests: read
 env:
@@ -84,6 +85,8 @@ jobs:
     steps:
       - name: Checkout app repo
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Checkout infra (scripts)
         uses: actions/checkout@v4
@@ -134,12 +137,20 @@ $(printf '%b' "$build_cmd")
           bash .infra/scripts/telegram-notify.sh "\$msg" || true
 
       - name: Close linked issues
-        if: success()
+        if: success() && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: \${{ github.token }}
           GH_REPO: \${{ github.repository }}
+          EVENT_BEFORE: \${{ github.event.before }}
         run: |
-          bash .infra/scripts/close-pr-issues.sh "\${{ github.sha }}" "Closed via production deploy \${{ github.server_url }}/\${{ github.repository }}/actions/runs/\${{ github.run_id }}"
+          set -euo pipefail
+          previous_sha=\$(gh run list --workflow deploy.yml --branch main --status success --json headSha --limit 1 --jq '.[0].headSha // empty')
+          if [ -z "\$previous_sha" ]; then previous_sha="\$EVENT_BEFORE"; fi
+          if [ -z "\$previous_sha" ] || [[ "\$previous_sha" =~ ^0+$ ]]; then
+            echo "::warning::No prior successful release SHA; skipping issue closure."
+            exit 0
+          fi
+          RELEASE_VERIFIED=true bash .infra/scripts/close-pr-issues.sh "\$previous_sha" "\$GITHUB_SHA" "Closed after verified production deploy \${{ github.server_url }}/\${{ github.repository }}/actions/runs/\${{ github.run_id }}"
 
       - name: Notify failure
         if: failure()
@@ -147,7 +158,7 @@ $(printf '%b' "$build_cmd")
           TELEGRAM_TOKEN: \${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT: \${{ secrets.TELEGRAM_CHAT }}
         run: |
-          msg="❌ <b>${image}</b> #\${{ github.run_number }} — build FAILED: \${{ github.server_url }}/\${{ github.repository }}/actions/runs/\${{ github.run_id }}"
+          msg="❌ <b>${image}</b> #\${{ github.run_number }} — release pipeline FAILED: \${{ github.server_url }}/\${{ github.repository }}/actions/runs/\${{ github.run_id }}"
           bash .infra/scripts/telegram-notify.sh "\$msg" || true
 
       - name: Notify abort

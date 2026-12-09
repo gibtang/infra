@@ -1,101 +1,131 @@
 #!/usr/bin/env bash
-# close-pr-issues.sh - close the GitHub issues linked to the PR that produced a commit.
+# Close same-repository issues linked by merged PRs in a verified release range.
 #
-# Usage: close-pr-issues.sh <commit-sha> [comment]
+# Usage: close-pr-issues.sh <base-sha> <head-sha> [comment]
 #
-# Designed for the post-deploy step in deploy.yml: given the SHA pushed to the
-# default branch, find the merged PR that produced it and close the issues it
-# references. Bookkeeping only — the deploy already succeeded, so this script
-# never fails the calling workflow: per-issue problems log a WARNING and are
-# skipped; the script always exits 0.
-#
-# Issue discovery (union, deduplicated, ascending):
-#   - closingIssuesReferences ("Closes/Fixes/Resolves #N" in the PR body)
-#   - every "#N" mention in the PR body that resolves to an open issue here
-#
-# No-ops (exit 0) when the commit has no merged PR (direct pushes) or the PR
-# references no resolvable open issues.
-#
-# Env:
-#   GH_TOKEN / GH_REPO  gh CLI auth + target repo (set by the workflow)
+# Call only after the caller verifies production deployment. Issue
+# links must use full same-repository GitHub URLs; incidental "#123" mentions
+# never close issues.
+# Ranges over CLOSE_PR_ISSUES_MAX_COMMITS (default 100) fail before GH requests.
 set -euo pipefail
 
-if [ $# -lt 1 ]; then
-  echo "Usage: $0 <commit-sha> [comment]" >&2
-  exit 1
+if [ "$#" -lt 2 ]; then
+  echo "Usage: $0 <base-sha> <head-sha> [comment]" >&2
+  exit 2
 fi
-sha="$1"
-comment="${2:-Closed via production deploy}"
 
-# 1. Find the PR associated with this commit (empty array for direct pushes).
-pr_json="$(gh api "repos/${GH_REPO}/commits/${sha}/pulls" 2>/dev/null || echo '[]')"
-pr_number="$(printf '%s' "$pr_json" | python3 -c '
-import json, sys
-try:
-    prs = json.load(sys.stdin)
-except Exception:
-    prs = []
-merged = [p for p in prs if p.get("merged_at")]
-print(merged[0]["number"] if merged else (prs[0]["number"] if prs else ""))
-' 2>/dev/null || true)"
+if [ "${RELEASE_VERIFIED:-}" != "true" ]; then
+  echo "ERROR: release verification is required before issue closure." >&2
+  exit 2
+fi
 
-if [ -z "$pr_number" ]; then
-  echo "No PR associated with ${sha}; nothing to close."
+: "${GH_REPO:?GH_REPO is required}"
+base_sha="$1"
+head_sha="$2"
+comment="${3:-Closed after verified production deploy}"
+max_commit_lookups="${CLOSE_PR_ISSUES_MAX_COMMITS:-100}"
+
+if ! [[ "$max_commit_lookups" =~ ^[1-9][0-9]*$ ]] || (( max_commit_lookups > 100 )); then
+  echo "ERROR: CLOSE_PR_ISSUES_MAX_COMMITS must be between 1 and 100." >&2
+  exit 2
+fi
+
+if [ "$base_sha" = "$head_sha" ]; then
+  echo "Release range is empty; nothing to close."
   exit 0
 fi
-echo "Found PR #${pr_number} for ${sha}"
 
-# 2. Collect candidate issue numbers from the PR.
-pr_info="$(gh pr view "$pr_number" --json closingIssuesReferences,body 2>/dev/null || echo '{}')"
-candidates="$(printf '%s' "$pr_info" | python3 -c '
+if ! git merge-base --is-ancestor "$base_sha" "$head_sha"; then
+  echo "::warning::Release base is not an ancestor of target SHA; skipping issue closure."
+  exit 0
+fi
+
+commits="$(git rev-list --reverse "${base_sha}..${head_sha}")"
+if [ -z "$commits" ]; then
+  echo "Release range contains no commits; nothing to close."
+  exit 0
+fi
+
+commit_count="$(printf '%s\n' "$commits" | wc -l | tr -d '[:space:]')"
+if (( commit_count > max_commit_lookups )); then
+  echo "ERROR: release range has ${commit_count} commits; limit is ${max_commit_lookups}. Refusing issue closure to protect GitHub API quota." >&2
+  exit 1
+fi
+
+pr_file="$(mktemp)"
+issue_file="$(mktemp)"
+trap 'rm -f "$pr_file" "$issue_file"' EXIT
+
+while IFS= read -r sha; do
+  [ -n "$sha" ] || continue
+  pr_json="$(gh api "repos/${GH_REPO}/commits/${sha}/pulls")"
+  printf '%s' "$pr_json" | python3 -c '
+import json, sys
+for pr in json.load(sys.stdin):
+    if pr.get("merged_at") and isinstance(pr.get("number"), int):
+        print(pr["number"])
+' >> "$pr_file"
+done <<< "$commits"
+
+pr_numbers="$(sort -un "$pr_file")"
+if [ -z "$pr_numbers" ]; then
+  echo "No merged PRs in verified release range; nothing to close."
+  exit 0
+fi
+
+while IFS= read -r pr_number; do
+  [ -n "$pr_number" ] || continue
+  pr_info="$(gh pr view "$pr_number" --json body,state)"
+  pr_state="$(printf '%s' "$pr_info" | python3 -c '
+import json, sys
+print(json.load(sys.stdin).get("state", ""))
+')"
+  if [ "$pr_state" != "MERGED" ]; then
+    echo "ERROR: PR #${pr_number} is not reported as merged." >&2
+    exit 1
+  fi
+
+  issue_numbers="$(printf '%s' "$pr_info" | python3 -c '
 import json, re, sys
-try:
-    data = json.load(sys.stdin)
-except Exception:
-    data = {}
-nums = set()
-for ref in (data.get("closingIssuesReferences") or []):
-    n = ref.get("number")
-    if n is not None:
-        nums.add(int(n))
-for m in re.findall(r"#(\d+)", data.get("body") or ""):
-    nums.add(int(m))
-print("\n".join(str(n) for n in sorted(nums)))
-' 2>/dev/null || true)"
+repo = sys.argv[1]
+body = json.load(sys.stdin).get("body") or ""
+pattern = r"https://github\.com/" + re.escape(repo) + r"/issues/([1-9][0-9]*)\b"
+for number in sorted(set(re.findall(pattern, body)), key=int):
+    print(number)
+' "$GH_REPO")"
+  if [ -n "$issue_numbers" ]; then
+    printf '%s\n' "$issue_numbers" >> "$issue_file"
+  fi
+done <<< "$pr_numbers"
 
-if [ -z "$candidates" ]; then
-  echo "PR #${pr_number} references no issues; nothing to close."
+issue_numbers="$(sort -un "$issue_file")"
+if [ -z "$issue_numbers" ]; then
+  echo "Merged PRs contain no full same-repository issue URLs."
   exit 0
 fi
 
 closed=0
-failed=0
-for n in $candidates; do
-  state="$(gh issue view "$n" --json state 2>/dev/null | python3 -c '
+while IFS= read -r number; do
+  [ -n "$number" ] || continue
+  issue_json="$(gh issue view "$number" --json state)"
+  state="$(printf '%s' "$issue_json" | python3 -c '
 import json, sys
-try:
-    print(json.load(sys.stdin).get("state", ""))
-except Exception:
-    print("")
-' 2>/dev/null || true)"
+print(json.load(sys.stdin).get("state", ""))
+')"
   case "$state" in
     OPEN)
-      if gh issue close "$n" --comment "$comment" >/dev/null 2>&1; then
-        echo "Closed issue #${n}"
-        closed=$((closed + 1))
-      else
-        echo "WARNING: failed to close issue #${n}" >&2
-        failed=$((failed + 1))
-      fi
+      gh issue close "$number" --comment "$comment" >/dev/null
+      echo "Closed issue #${number}"
+      closed=$((closed + 1))
       ;;
     CLOSED)
-      echo "Issue #${n} already closed; skipping."
+      echo "Issue #${number} already closed; skipping."
       ;;
     *)
-      echo "#${n} is not an open issue in ${GH_REPO}; skipping."
+      echo "ERROR: unexpected state for issue #${number}: ${state:-missing}" >&2
+      exit 1
       ;;
   esac
-done
+done <<< "$issue_numbers"
 
-echo "Done: ${closed} closed, ${failed} failed."
-exit 0
+echo "Done: ${closed} issue(s) closed."
