@@ -83,7 +83,7 @@ apps:
 - name: coupon-squirrel
   repo: gibtang/coupon-squirrel-web
   image: ghcr.io/gibtang/coupon-squirrel
-  coolify_uuid: bt5brg9jwoldzoxorkerpge4
+  coolify_uuid: gtfsve5e8vhb89c1sr7jkewb
   build_args:
   - NEXT_PUBLIC_GA_ID
   - NEXT_PUBLIC_GA_MEASUREMENT_ID
