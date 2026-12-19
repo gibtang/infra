@@ -18,6 +18,6 @@ on:
     secrets: {}
 jobs:
   deprecated:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux]
     steps:
       - run: echo "This workflow is deprecated. See docs/adding-a-new-app.md."
