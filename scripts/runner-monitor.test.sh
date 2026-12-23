@@ -137,7 +137,8 @@ assert_no_literal_newline_escape() {
 }
 
 # Offline aged queues alert once; in-progress workflows are scanned for queued siblings.
-run_monitor episode offline >/dev/null
+alert_output="$(run_monitor episode offline 2>&1)"
+assert_no_literal_newline_escape "$alert_output" 'outage alert diagnostic'
 [[ "$(count_notifications)" == 2 ]] || fail 'offline queue did not alert once'
 grep -q 'Runner queue outage' "$TELEGRAM_CAPTURE" || fail 'outage notification missing'
 run_monitor episode offline >/dev/null
@@ -148,7 +149,8 @@ run_monitor in-progress inprogress >/dev/null
 # Online capacity alone is not recovery while queued jobs remain; a complete drain recovers once.
 run_monitor episode matched >/dev/null
 [[ "$(count_notifications)" == 4 ]] || fail 'queued jobs caused premature recovery'
-run_monitor episode noqueue >/dev/null
+recovery_output="$(run_monitor episode noqueue 2>&1)"
+assert_no_literal_newline_escape "$recovery_output" 'recovery diagnostic'
 [[ "$(count_notifications)" == 6 ]] || fail 'queue drain did not send one recovery'
 run_monitor episode noqueue >/dev/null
 [[ "$(count_notifications)" == 6 ]] || fail 'queue-drained recovery was not deduplicated'
@@ -215,9 +217,10 @@ run_monitor invalid-status offline >/dev/null
 # API failure does not report recovery or clear state.
 run_monitor api-outage offline >/dev/null
 before="$(count_notifications)"
-if run_monitor api-outage api_error >/dev/null 2>&1; then
+if scan_incomplete_output="$(run_monitor api-outage api_error 2>&1)"; then
   fail 'API failure unexpectedly succeeded'
 fi
+assert_no_literal_newline_escape "$scan_incomplete_output" 'scan-incomplete diagnostic'
 [[ "$(count_notifications)" == "$before" ]] || fail 'API error sent a recovery notification'
 run_monitor api-outage offline >/dev/null
 [[ "$(count_notifications)" == "$before" ]] || fail 'API error cleared the active episode'
