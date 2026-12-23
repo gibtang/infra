@@ -1,0 +1,11 @@
+[Unit]
+Description=Monitor GitHub Actions runner queues
+
+[Service]
+Type=oneshot
+EnvironmentFile=-%h/.config/runner-monitor/env
+ExecStart=%h/.local/share/runner-monitor/runner-monitor.sh
+TimeoutStartSec=180s
+RuntimeMaxSec=180s
+NoNewPrivileges=true
+PrivateTmp=true
